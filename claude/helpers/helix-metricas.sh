@@ -51,14 +51,111 @@ def file_age_days(path):
 prob_ctx = []
 score_ctx = 100
 
+# Native /doctor thresholds with a 200k-token window: 40k chars per file, 120k in total.
+FILE_LIMIT_CHARS  = 40_000
+TOTAL_LIMIT_CHARS = 120_000
+MEMORY_LOAD_CAP   = 25_000   # Claude Code loads at most ~25 KB of MEMORY.md
+EXTRAS_MAX_FILES  = 5
+EXTRAS_MAX_CHARS  = 30_000
+
+def read_text(p):
+    try:
+        return Path(p).read_text(errors='ignore')
+    except OSError:
+        return ''
+
+def is_path_scoped_rule(text):
+    """A rule with `paths:` in its frontmatter only loads for matching files."""
+    if not text.startswith('---'):
+        return False
+    end = text.find('\n---', 3)
+    return end != -1 and re.search(r'(?m)^paths\s*:', text[3:end]) is not None
+
 claude_md = global_dir / 'CLAUDE.md'
-lines = len(claude_md.read_text().splitlines()) if claude_md.exists() else 0
+global_text = read_text(claude_md)
+lines = len(global_text.splitlines())
 if lines > 400:
-    prob_ctx.append(f"CLAUDE.md en {lines} líneas — CRÍTICO (límite: 350). Ejecutar /helix-actualiza.")
+    prob_ctx.append(f"CLAUDE.md global en {lines} líneas — CRÍTICO (límite: 350). Afecta a TODOS los proyectos. "
+                    f"Revisar con /doctor prompt-audit {claude_md} y luego /helix-actualiza.")
     score_ctx -= 40
 elif lines > 350:
-    prob_ctx.append(f"CLAUDE.md en {lines} líneas — elevado (límite: 350)")
+    prob_ctx.append(f"CLAUDE.md global en {lines} líneas — elevado (límite: 350)")
     score_ctx -= 20
+
+instr = {
+    "global_lineas": lines, "global_chars": len(global_text),
+    "proyecto_archivos": [], "proyecto_lineas": 0, "proyecto_chars": 0,
+    "rules_chars": 0, "memory_chars": 0,
+    "extras_archivos": 0, "extras_chars": 0,
+    "total_chars": len(global_text), "prompt_audit_recomendado": False,
+}
+
+if project:
+    root = Path(project).resolve()
+    global_file = claude_md.resolve() if claude_md.exists() else None
+
+    # Instruction files of the project root and its ancestors (all load every session).
+    # os.path.isfile swallows EACCES (Path.is_file re-raises it on 3.10); dedupe by
+    # target so `AGENTS.md -> CLAUDE.md` symlinks are counted once.
+    proj_files = []
+    seen = {global_file}
+    for d in [root, *root.parents]:
+        for name in ('CLAUDE.md', 'CLAUDE.local.md', 'AGENTS.md', '.claude/CLAUDE.md', '.claude/AGENTS.md'):
+            f = d / name
+            if not os.path.isfile(f):
+                continue
+            target = f.resolve()
+            if target not in seen:
+                seen.add(target)
+                proj_files.append(f)
+    proj_texts = {f: read_text(f) for f in proj_files}
+    proj_lines = sum(len(t.splitlines()) for t in proj_texts.values())
+    proj_chars = sum(len(t) for t in proj_texts.values())
+    biggest = max(proj_texts, key=lambda f: len(proj_texts[f]), default=None)
+
+    # Rules without `paths:` load every session; skills/commands/agents load on demand.
+    rules_chars = 0
+    for f in (root / '.claude/rules').glob('**/*.md'):
+        t = read_text(f)
+        if not is_path_scoped_rule(t):
+            rules_chars += len(t)
+    extras = [f for sub in ('skills', 'commands', 'agents', 'output-styles')
+              for f in (root / '.claude' / sub).glob('**/*.md')]
+    extras_chars = sum(len(read_text(f)) for f in extras)
+
+    mem_dir = global_dir / 'projects' / re.sub(r'[^A-Za-z0-9]', '-', str(root)) / 'memory'
+    memory_chars = min(len(read_text(mem_dir / 'MEMORY.md')), MEMORY_LOAD_CAP)
+
+    total_chars = len(global_text) + proj_chars + rules_chars + memory_chars
+    instr.update({
+        "proyecto_archivos": [str(f) for f in proj_files],
+        "proyecto_lineas": proj_lines, "proyecto_chars": proj_chars,
+        "rules_chars": rules_chars, "memory_chars": memory_chars,
+        "extras_archivos": len(extras), "extras_chars": extras_chars,
+        "total_chars": total_chars,
+    })
+
+    if proj_lines > 600 or (biggest and len(proj_texts[biggest]) > FILE_LIMIT_CHARS):
+        prob_ctx.append(f"CLAUDE.md del proyecto en {proj_lines} líneas ({proj_chars // 1000} KB) — CRÍTICO (límite: 350). "
+                        f"Revisar con /doctor prompt-audit {biggest} y luego /helix-actualiza.")
+        score_ctx -= 30
+        instr["prompt_audit_recomendado"] = True
+    elif proj_lines > 350:
+        prob_ctx.append(f"CLAUDE.md del proyecto en {proj_lines} líneas — elevado (límite: 350)")
+        score_ctx -= 15
+
+    if total_chars > TOTAL_LIMIT_CHARS:
+        prob_ctx.append(f"Instrucciones cargadas en cada sesión: {total_chars // 1000} KB en total "
+                        f"(límite de /doctor: {TOTAL_LIMIT_CHARS // 1000} KB con ventana de 200k). "
+                        f"Global {len(global_text) // 1000} KB + proyecto {proj_chars // 1000} KB "
+                        f"+ rules {rules_chars // 1000} KB + memoria {memory_chars // 1000} KB.")
+        score_ctx -= 15
+
+    if len(extras) >= EXTRAS_MAX_FILES or extras_chars > EXTRAS_MAX_CHARS:
+        prob_ctx.append(f"{len(extras)} archivos en .claude/ (skills/commands/agents, {extras_chars // 1000} KB) — "
+                        f"revisar su contenido con /doctor prompt-audit (helix-salud no lo lee).")
+        score_ctx -= 5
+        instr["prompt_audit_recomendado"] = True
 
 if project:
     analysis = Path(project) / '.claude/memory/helix-analysis.md'
@@ -241,6 +338,7 @@ result = {
     "alerta":          alerta,
     "total_problemas": len(todos_problemas),
     "claude_md_lineas": lines,
+    "instrucciones":    instr,
     "agentes_activos":  agentes,
     "skills_total":     skills,
 }
