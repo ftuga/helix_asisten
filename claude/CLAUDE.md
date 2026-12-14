@@ -231,24 +231,25 @@ Propuesta arquitectónica diferida con gates explícitos. Detalle: `~/.helix/mem
 - **Garantía dura:** `egress-known-domains.txt` es allowlist **curada a mano** — helix-nav NUNCA la auto-agrega (los first-seen van a `nav-seen-domains.txt`, sin conferir confianza). Raw bytes nunca se escriben a disco ni a contexto; solo el markdown saneado.
 - **Auditado por review adversarial independiente** (code-reviewer, 2026-07-15): 8 hallazgos cerrados (C-1 SSRF any-private, H-1 DNS-rebind, H-2 DDG entity-decode, H-3 allowlist poisoning, M-1 gzip-bomb, M-3 unicode invisible, M-4 distill nonce, L-1..L-4). Tests: `scripts/tests/test-helix-nav.sh` 21/21.
 
-### npm supply-chain (incidente TanStack/Mistral 2026-05-15)
-- **Regla dura para TODOS los proyectos Node.js / TypeScript**: usar `pnpm@11+` como package manager. Defensas built-in contra postinstall scripts maliciosos.
+### npm supply-chain (incidente TanStack 2026-05-11; regla corregida 2026-12-13 para pnpm 11)
+- **Regla dura para TODOS los proyectos Node.js / TypeScript**: usar `pnpm@11+` como package manager. Sus valores por defecto ya defienden: espera de un día antes de instalar una versión recién publicada (`minimumReleaseAge: 1440`), scripts de instalación de dependencias bloqueados con la instalación detenida si alguno no está aprobado (`strictDepBuilds`), y dependencias transitivas desde git o tarball bloqueadas (`blockExoticSubdeps`).
 - En cada `package.json` nuevo agregar:
   ```json
-  "packageManager": "pnpm@11.0.0",
-  "engines": { "pnpm": ">=11.0.0", "node": ">=20" },
-  "pnpm": { "onlyBuiltDependencies": ["<whitelist mínima>"] }
+  "packageManager": "pnpm@<versión 11.x exacta>",
+  "engines": { "pnpm": ">=11.0.0", "node": ">=22" }
   ```
-- En cada proyecto nuevo crear `.npmrc` con:
+  Node 20 quedó sin soporte el 2026-04-30: `engines` no debe admitirlo.
+- La política va en `pnpm-workspace.yaml`. pnpm 11 ignora el campo `pnpm` de `package.json` y, en `.npmrc`, todo lo que no sea registro, autenticación o red:
+  ```yaml
+  allowBuilds:          # lista mínima de paquetes que pueden correr scripts de instalación
+    esbuild: true
+  # minimumReleaseAge: 1440 ya es el valor por defecto: declararlo solo para subirlo, nunca para bajarlo
   ```
-  minimum-release-age=1440      # 24h de buffer antes de instalar
-  ignore-scripts=true           # bloquea pre/post/install scripts
-  prefer-frozen-lockfile=true
-  audit=false                   # silencia npm audit; usar pnpm audit
-  ```
+  Nunca `dangerouslyAllowAllBuilds: true`, `strictDepBuilds: false` ni `blockExoticSubdeps: false`.
+- `.npmrc` solo para registro y autenticación, con el token por variable de entorno (`${NPM_TOKEN}`), nunca escrito. Los ajustes viejos (`minimum-release-age`, `ignore-scripts`, `prefer-frozen-lockfile`, `onlyBuiltDependencies`) ahí no hacen nada: moverlos a `pnpm-workspace.yaml` con su nombre nuevo o borrarlos.
 - En Dockerfile multi-stage: instalar `corepack` y activar `pnpm@11` antes de `pnpm install --frozen-lockfile`. NO usar `npm install`.
-- Antes de declarar listo cualquier proyecto Node, verificar que `package-lock.json` no exista (solo `pnpm-lock.yaml`).
-- Documentación incidente: paquetes comprometidos saltaron de TanStack a Mistral, OpenSearch, UiPath, PyPI por reuso de credenciales. Cualquier instalación posterior al 2026-05-15 sin estas defensas está en riesgo.
+- Antes de declarar listo cualquier proyecto Node, verificar que `package-lock.json` no exista (solo `pnpm-lock.yaml`) y correr `python3 ~/.helix/skills/helix-security-audit/deps-audit/deps_audit.py inventory <proyecto> --out <carpeta>`, que avisa de ajustes ignorados, scripts sin aprobar y runtimes sin soporte, sin usar red.
+- Incidente: el 2026-05-11 (19:20–19:26 UTC) salieron versiones maliciosas de paquetes de TanStack desde su propio flujo de publicación, por un job `pull_request_target`, envenenamiento de la caché de CI y un token OIDC leído de la memoria del runner; no se robaron tokens de npm de TanStack. Las credenciales robadas a quienes instalaron esas versiones llevaron el gusano a otros publicadores y a PyPI (este registro mencionaba Mistral, OpenSearch y UiPath). Fuente: postmortem de TanStack.
 - [2026-06-12/13] **Capa 3 multi-sesión — seguridad** (sprints 1-3, detalle en `topics/agent-teams-status.md` + `topics/evolution-history.md` #100-105): HSL L4 ciego al árbol vivo corregido (integrity-check.sh resuelve TARGETS desde CLAUDE_CONFIG_DIR — lección: al migrar config grep TODOS los paths hardcodeados); mailbox hardening 6 mitigaciones (F-01..F-06,F-09); F-02 cerrado con board journal hash-chain + reconcile (lead lo corre en cada review). Lección de proceso: un guard debe cubrir TODAS las vías al estado protegido, no solo la obvia (sentinel medio-efectivo).
 - [2026-06-13] ACE CRITICA en session-end.sh (sprint 4, hallazgo guardian via cross-review): python3 -c interpolaba $TOOL_CALLS (leido de /tmp/helix-cost-*, world-writable) en el SOURCE — un payload space-free como '+__import__("os").system(...)+' ejecuta pese a tr -d space y .isdigit() porque la inyeccion ocurre en parse-time antes del guard. Amplificado por fallback ls -t /tmp/helix-cost-* que tomaba cualquier archivo plantado (no requiere session-id). Vector real via npm postinstall (ya en threat model). Mismo patron en self-check.sh:212 ($BITACORA). Fix: pasar valores como sys.argv (DATA) nunca interpolar en -c source; eliminar fallback ls -t /tmp. Leccion: el agente security-auditor de Capa 1 MISSED esto; el cross-review humano-equivalente del guardian lo encontro — un solo par de ojos de seguridad no basta. Verificar cada python3/-c y sh -c por interpolacion de variables
 - [2026-06-13] ACE fix incompleto si no se barre la CLASE completa: el fix inicial de C-1 (session-end.sh) dejo viva una SEGUNDA instancia identica en helix-swarm-panel.sh:35-43 (mismo ls -t /tmp/helix-cost-* + python3 -c interpolado). El guardian insistio en barrer statusline+swarm-panel — statusline.sh:321 resulto seguro (path exacto + read bash), pero swarm-panel era vulnerable. Leccion reforzada: al corregir una vuln tratar el patron como anti-pattern codebase-wide (grep TODOS los python3 -c y sh -c con interpolacion), no solo el sink reportado. M-4 tambien: un creator-override.yaml estaba 644 entre hermanos 400 — violacion D5.C, fixed a 400
